@@ -39,7 +39,7 @@ Add NetSocket to your `Package.swift`:
 
 ```swift
 dependencies: [
-  .package(url: "https://github.com/mierau/netsocket.git", from: "0.3.0"),
+  .package(url: "https://github.com/mierau/netsocket.git", from: "0.3.1"),
 ],
 targets: [
   .target(name: "MyApp", dependencies: [
@@ -217,17 +217,11 @@ await socket.close()        // Sends what's still queued, then ends the connecti
 await socket.forceClose()   // Ends it now, dropping anything unsent
 ```
 
-`close()` returns straight away. What's queued goes in the background, and the connection ends once it's gone. If the other end has stopped reading, it never goes, and the connection stays open until `forceClose()`. So a server closing a client should follow up with `forceClose()` after a deadline:
+`close()` returns straight away. What's queued goes in the background, and the connection ends once Network has taken it. If that hasn't happened within 30 seconds, as when the other end has stopped reading, the connection's cut and the rest dropped, as `forceClose()` does. So a closed socket never stays open for good, even after you've let go of it. Call `forceClose()` to cut it sooner, as when dropping a client that's stopped reading.
 
-```swift
-await socket.close()
-Task {
-  try? await Task.sleep(for: .seconds(10))
-  await socket.forceClose()   // Does nothing if the connection has already ended
-}
-```
+There are two things `close()` can't promise. Over TLS, Network can take the end of the stream while some of what's before it is still waiting to go, so if the other end is slow to read, the last of it can be lost. And if the other end is still sending when the connection ends, it can be reset before it's read the last of what you sent. When the other end has to get everything, have it close first: read until it does, which throws `NetSocketError.closed`, then close.
 
-Closing fails any pending reads and writes with `NetSocketError.closed`. When the peer closes the connection, anything it sent before closing can still be read. Reads after that throw:
+Closing fails pending reads with `NetSocketError.closed`, and reads and writes after it throw the same. A write that's already under way still goes first. When the peer closes the connection, anything it sent before closing can still be read. Reads after that throw:
 
 - `NetSocketError.closed` if everything was read
 - `NetSocketError.insufficientData(expected:got:)` if the connection closed partway through a read

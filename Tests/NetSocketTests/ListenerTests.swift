@@ -181,6 +181,29 @@ struct ListenerTests {
   }
 
   @available(macOS 15, iOS 18, tvOS 18, visionOS 2, *)
+  @Test func closingOverTLSEndsTheStreamAtOnce() async throws {
+    let server = try TestIdentity()
+    let listener = try await NetSocket.listen(tls: .server(identity: server.identity), interface: .loopback)
+    var sockets = listener.makeAsyncIterator()
+    let client = try await NetSocket.connect(host: "127.0.0.1", port: listener.port, tls: .trusting(server.certificate))
+    let socket = try #require(await sockets.next())
+
+    // The other end never sees a TLS stream end before the connection does, so closing can't wait
+    // for it to close first, or it'd only end when cut, 30 seconds on.
+    let started = ContinuousClock.now
+    try await socket.write(Data("bye".utf8))
+    await socket.close()
+    #expect(try await client.read(3, encoding: .utf8) == "bye")
+    await expect(.closed) {
+      try await client.read(1)
+    }
+    #expect(ContinuousClock.now - started < .seconds(5))
+
+    await client.close()
+    await listener.stop()
+  }
+
+  @available(macOS 15, iOS 18, tvOS 18, visionOS 2, *)
   @Test func connectionsWhoseHandshakeFailsAreNeverHandedOver() async throws {
     let server = try TestIdentity()
     let listener = try await NetSocket.listen(tls: .server(identity: server.identity), interface: .loopback)

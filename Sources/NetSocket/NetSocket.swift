@@ -47,6 +47,9 @@ public actor NetSocket {
     /// A server can choose `.utility`, so the work its connections make gives way to the app
     /// around it.
     public var priority: TaskPriority?
+    /// How long `close()` has to finish before it cuts the connection. Not public, as there's
+    /// nothing to tune, but tests shorten it.
+    var closeTimeout: Duration = .seconds(30)
     public init() {}
 
     /// The quality of service of the socket's queues, to match ``priority``
@@ -194,10 +197,20 @@ public actor NetSocket {
 
   /// Close the connection, after sending what's still queued
   ///
-  /// It returns straight away. Bytes queued with ``send(_:sent:)`` go in the background, and the
-  /// connection ends once they've gone. If the other end has stopped reading, the connection stays
-  /// open until it reads them, or until ``forceClose()``. Pending reads and writes fail with
-  /// ``NetSocketError/closed``, and unread data is discarded. Calling it again does nothing.
+  /// It returns straight away. What's still on its way, from ``send(_:sent:)`` or a write that
+  /// hasn't returned, goes first, in the background, and then the stream and the connection end.
+  /// Over TLS, Network can end the connection before it's sent everything, so if the other end is
+  /// slow to read, the last of it can be lost. Over either, if the other end is still sending when
+  /// the connection ends, it can be reset before it's read the last of it. When the other end has to
+  /// get it all, have it close first: read until it does, which throws ``NetSocketError/closed``,
+  /// then close.
+  ///
+  /// If it hasn't finished within 30 seconds, as when the other end has stopped reading, the
+  /// connection's cut, and anything unsent dropped, as ``forceClose()`` does. So a closed socket
+  /// can't stay open for good, even once it's been let go of.
+  ///
+  /// Pending reads fail with ``NetSocketError/closed``, and unread data is discarded. Calling it
+  /// again does nothing.
   public func close() {
     self.shutdown(.closed, gracefully: true)
     self.discardBuffer()
@@ -234,7 +247,7 @@ public actor NetSocket {
   /// sending to many connections at once costs no more than the sends themselves. Use it once the
   /// socket is ready, as one from `connect` or a ``Listener`` is. `sent` is called on the socket's
   /// queue once the bytes have been taken, or with why they couldn't be, as when the socket's
-  /// closed. ``close()`` sends what's queued before it closes.
+  /// closed. ``close()`` sends what's queued before it closes, giving it up to 30 seconds.
   public nonisolated func send(_ data: Data, sent: (@Sendable (NetSocketError?) -> Void)? = nil) {
     self.connection.send(content: data, completion: .contentProcessed { error in
       sent?(error.map { NetSocketError.failed(underlying: $0) })
@@ -567,9 +580,8 @@ public actor NetSocket {
   /// a failed state, or a buffer overflow. Later calls do nothing, except to force a graceful
   /// close that's still sending to end now.
   ///
-  /// - Parameter gracefully: Whether what's been sent goes first, as for our own close(). The
-  ///   stream ends after it, and the connection's cancelled once that's gone, since cancelling at
-  ///   once drops what Network hasn't sent yet.
+  /// - Parameter gracefully: Whether what's been sent goes first, as for our own close(). See
+  ///   ``finish(_:within:on:)``.
   private func shutdown(_ error: NetSocketError, force: Bool = false, gracefully: Bool = false) {
     guard !self.isClosed else {
       if force {
@@ -585,15 +597,35 @@ public actor NetSocket {
     if force {
       self.connection.forceCancel()
     } else if gracefully, self.ready {
-      let connection = self.connection
-      connection.send(content: nil, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { _ in
-        connection.cancel()
-      })
+      Self.finish(self.connection, within: self.config.closeTimeout, on: self.queue)
     } else {
       // Not ready, as a refused connect isn't, which Network would otherwise keep retrying.
       self.connection.cancel()
     }
     self.failAllWaiters(error)
+  }
+
+  /// Ends `connection`'s stream after what's been sent, and cancels it once Network has taken that
+  /// end. Over TCP, Network takes it once everything before it has gone to the system, which sends
+  /// the rest. Over TLS, it can take it sooner, while some of what's before it is still waiting to
+  /// go, which cancelling then drops.
+  ///
+  /// TCP never gives up on a peer that keeps acknowledging but won't read, which leaves cutting
+  /// that short to whoever closed it, as systems do with the sockets apps have closed, so it's cut
+  /// after `timeout`. None of it needs the socket, which can be let go of while it finishes.
+  private static func finish(_ connection: NWConnection, within timeout: Duration, on queue: DispatchQueue) {
+    connection.send(content: nil, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { _ in
+      connection.cancel()
+    })
+    // Weak, so a connection that's ended isn't kept until then, and on its queue, where its state
+    // changes.
+    let (seconds, attoseconds) = timeout.components
+    queue.asyncAfter(deadline: .now() + Double(seconds) + Double(attoseconds) / 1e18) { [weak connection] in
+      guard let connection, connection.state != .cancelled else {
+        return
+      }
+      connection.forceCancel()
+    }
   }
 
   func ensureReady() async throws {

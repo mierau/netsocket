@@ -35,7 +35,7 @@ The socket stops receiving once ``NetSocket/NetSocket/Config-swift.struct/receiv
 
 ### Closing
 
-When the peer closes the connection, anything it sent first can still be read. Reads after that throw ``NetSocketError/closed``, or ``NetSocketError/insufficientData(expected:got:)`` if the connection closed partway through a read. Calling ``NetSocket/NetSocket/close()`` fails pending reads and writes and discards unread data. Bytes queued with ``NetSocket/NetSocket/send(_:sent:)`` still go before the stream ends, and ``NetSocket/NetSocket/forceClose()`` ends it at once, without them.
+When the peer closes the connection, anything it sent first can still be read. Reads after that throw ``NetSocketError/closed``, or ``NetSocketError/insufficientData(expected:got:)`` if the connection closed partway through a read. Calling ``NetSocket/NetSocket/close()`` fails pending reads and discards unread data. What's still queued, from ``NetSocket/NetSocket/send(_:sent:)`` or a write under way, goes before the stream ends, for up to 30 seconds, after which the connection's cut, as ``NetSocket/NetSocket/forceClose()`` does at once. Over TLS, Network can end the connection before it's sent the last of it, so when the other end has to get everything, have it close first.
 
 Cancelling the task that's waiting on a read throws `CancellationError` and leaves the socket usable.
 

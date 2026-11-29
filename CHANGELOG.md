@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.1
+
+- `close()` can't keep a connection open for good. If what's queued hasn't gone within 30 seconds, as when the other end has stopped reading, the connection's cut and the rest dropped, as `forceClose()` does. Before, a closed socket whose other end had stopped reading stayed open, with everything queued for it in memory, even once it was let go of, when nothing was left to end it. TCP never gives up on a peer that keeps acknowledging but won't read, so that's left to whoever closed the connection, the way systems limit how long they keep sending on sockets apps have closed.
+- The docs say what `close()` can't promise. Over TLS, Network can end the connection before it's sent the last of what's queued, which is lost if the other end is slow to read. And if the other end is still sending when the connection ends, it can be reset before it's read the last of it. When the other end has to get everything, have it close first.
+- The docs no longer say closing fails pending writes. A write that's under way when you close goes first, like what's queued.
+
 ## 0.3.0
 
 - Added `send(_:sent:)`, which queues bytes and returns straight away, rather than waiting for the network stack to take them as `write` does. They go in the order they're sent, after anything already written, and `sent` is told once they've gone, or why not. A server sending to many connections at once no longer waits on each one. In Hotline's server with 1,000 people on, a login took 18 ms of CPU instead of about 200, and a chat message 45 µs for each person it reached instead of about 130.

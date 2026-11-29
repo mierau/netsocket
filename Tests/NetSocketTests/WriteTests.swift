@@ -1,5 +1,5 @@
 import Foundation
-import NetSocket
+@testable import NetSocket
 import Testing
 
 @Suite("Writing", .timeLimit(.minutes(1)))
@@ -95,6 +95,71 @@ struct WriteTests {
       var results = sent.makeAsyncIterator()
       let result = await results.next()
       #expect(result != nil && result! != nil)
+    }
+  }
+
+  @Test func closeThatFinishesInTimeEndsTheStream() async throws {
+    var config = NetSocket.Config()
+    config.closeTimeout = .milliseconds(200)
+    // Sockets at both ends: a raw connection that gets the end of the stream with the last of the
+    // data fails its next receive, rather than seeing the end again.
+    let listener = try await NetSocket.listen(config: config, interface: .loopback)
+    var sockets = listener.makeAsyncIterator()
+    let client = try await NetSocket.connect(host: "127.0.0.1", port: listener.port)
+    let socket = try #require(await sockets.next())
+
+    let payload = patternData(count: 500_000)
+    socket.send(payload)
+    await socket.close()
+    #expect(try await client.read(payload.count) == payload)
+    // The end of the stream, not a cut, which the other end might never see.
+    await expect(.closed) {
+      try await client.read(1)
+    }
+    // The limit passing after it's ended leaves it be.
+    try await Task.sleep(for: .milliseconds(400))
+
+    await client.close()
+    await listener.stop()
+  }
+
+  @Test func closeCutsAConnectionThePeerWontTakeEvenOnceItsLetGo() async throws {
+    var config = NetSocket.Config()
+    config.closeTimeout = .milliseconds(300)
+    let server = try await TestServer.start()
+    defer { server.stop() }
+    let (sent, told) = AsyncStream.makeStream(of: NetSocketError?.self)
+    let closed: ContinuousClock.Instant
+    do {
+      let socket = try await NetSocket.connect(host: "127.0.0.1", port: server.port, config: config)
+      // More than the network holds for a peer that isn't reading, so the close can't finish.
+      socket.send(Data(count: 32 * 1024 * 1024)) { told.yield($0) }
+      await socket.close()
+      closed = .now
+    }
+    let peer = await server.accept()
+    defer { peer.connection.cancel() }
+    // With nothing holding the socket, and no forceClose(), it's still cut once the limit's up,
+    // dropping what hadn't gone.
+    var results = sent.makeAsyncIterator()
+    let result = await results.next()
+    #expect(result != nil && result! != nil)
+    #expect(ContinuousClock.now - closed >= .milliseconds(300))
+  }
+
+  @Test func closeCutsShortAWriteThePeerWontTake() async throws {
+    var config = NetSocket.Config()
+    config.closeTimeout = .milliseconds(300)
+    try await withConnectedSocket(config: config) { socket, _ in
+      let writing = Task {
+        try await socket.write(Data(count: 32 * 1024 * 1024))
+      }
+      // Long enough for the write to be handed over, and stuck on the peer.
+      try await Task.sleep(for: .milliseconds(100))
+      await socket.close()
+      await #expect(throws: NetSocketError.self) {
+        try await writing.value
+      }
     }
   }
 }
